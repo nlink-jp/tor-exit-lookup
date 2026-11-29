@@ -105,7 +105,7 @@ func TestNoListIsNoList(t *testing.T) {
 	cl := open(t, newEngine(t, false)) // store not written
 	for _, tc := range [][2]string{{"check_ip", `{"ip":"1.2.3.4"}`}, {"list_status", ``}} {
 		e := toolErr(t, cl, tc[0], tc[1])
-		if e.Code != CodeNoList || !strings.Contains(e.Message, "Call the update_list tool") {
+		if e.Code != CodeNoList || !strings.HasSuffix(e.Message, "\nCall the update_list tool to download the Tor exit list.") {
 			t.Errorf("%s: %+v, want no_list hinting update_list", tc[0], e)
 		}
 	}
