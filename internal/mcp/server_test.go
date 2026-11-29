@@ -102,10 +102,12 @@ func TestCheckIPNotExit(t *testing.T) {
 // With no list, check_ip and list_status are no_list, with today's message
 // pointing at update_list (ADR-0002).
 func TestNoListIsNoList(t *testing.T) {
-	cl := open(t, newEngine(t, false)) // store not written
+	e := newEngine(t, false) // store not written
+	_, loadErr := e.LoadList()
+	cl := open(t, e)
 	for _, tc := range [][2]string{{"check_ip", `{"ip":"1.2.3.4"}`}, {"list_status", ``}} {
 		e := toolErr(t, cl, tc[0], tc[1])
-		if e.Code != CodeNoList || !strings.HasSuffix(e.Message, "\nCall the update_list tool to download the Tor exit list.") {
+		if e.Code != CodeNoList || e.Message != loadErr.Error()+"\nCall the update_list tool to download the Tor exit list." {
 			t.Errorf("%s: %+v, want no_list hinting update_list", tc[0], e)
 		}
 	}
@@ -117,9 +119,10 @@ func TestAnUnreadableStoreIsListError(t *testing.T) {
 	if err := os.WriteFile(e.Cfg.StorePath, []byte("not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	_, loadErr := e.LoadList()
 	cl := open(t, e)
 	for _, tc := range [][2]string{{"check_ip", `{"ip":"1.2.3.4"}`}, {"list_status", ``}} {
-		if te := toolErr(t, cl, tc[0], tc[1]); te.Code != CodeListError {
+		if te := toolErr(t, cl, tc[0], tc[1]); te.Code != CodeListError || te.Message != loadErr.Error() {
 			t.Errorf("%s: %+v, want list_error", tc[0], te)
 		}
 	}
@@ -135,8 +138,10 @@ func TestAFailedDownloadIsUpdateFailed(t *testing.T) {
 	}
 	e.Fetcher = fakeFetcher{failURL: "torbulkexitlist"}
 	te := toolErr(t, open(t, e), "update_list", "")
-	if te.Code != CodeUpdateFailed || !strings.HasPrefix(te.Message, "update failed: ") {
-		t.Errorf("%+v", te)
+	// The engine fails the same way again, and says the same thing.
+	_, updErr := e.Update(context.Background())
+	if te.Code != CodeUpdateFailed || updErr == nil || te.Message != "update failed: "+updErr.Error() {
+		t.Errorf("%+v (engine: %v)", te, updErr)
 	}
 	if after, _ := os.ReadFile(e.Cfg.StorePath); !bytes.Equal(before, after) {
 		t.Error("the store changed although the update failed")
