@@ -101,7 +101,7 @@ Tor exit list は頻繁に変わります（上流は約 30 分ごとに更新�
 
 **エラーは構造化されています.** ツールの失敗は `{"code": …, "message": …, "details": …}`
 の JSON で、分岐に使えるコード（`invalid_arguments`・`missing_argument`・`no_list`・
-`list_error`・`update_failed`）を持ちます。一覧は `get_usage` の説明書にあります。
+`list_error`・`update_failed`・`internal_error`）を持ちます。一覧は `get_usage` の説明書にあります。
 
 登録例:
 
