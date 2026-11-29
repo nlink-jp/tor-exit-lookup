@@ -108,8 +108,10 @@ failing. `status` never fetches; it reports the cached state as-is.
 
 ## The MCP surface
 
-`tor-exit-lookup mcp` drives the same `engine` over a standard-library JSON-RPC
-2.0 stdio loop, so CLI and MCP answers cannot diverge. Results are small (a
+`tor-exit-lookup mcp` drives the same `engine` over stdio, on the organization's
+modules nlink-jp/mcp (the protocol, both eras; ADR-0001) and nlink-jp/mcptool
+(argument decoding, structured errors, serving; ADR-0002), so CLI and MCP
+answers cannot diverge. Results are small (a
 yes/no plus a little metadata), so — unlike asn-lookup's reverse lookups — there
 is no file-mediation and no workspace. The server caches the parsed set keyed by
 the store's mtime and reloads after `update_list`. The `get_usage` manual is

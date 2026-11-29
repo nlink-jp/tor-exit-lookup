@@ -18,9 +18,13 @@ All notable changes to this project are documented here. The format follows
     is `missing_argument` with `details.one_of`; the others are `no_list`,
     `list_error` and `update_failed`, with today's messages. The `get_usage`
     manual's recovery table is read by code.
-  - Results are JSON on one line (no indentation). The values are the same.
+  - Results are JSON on one line (no indentation), and `<`, `>` and `&` arrive
+    unescaped (an `&` in a configured URL or path no longer arrives as
+    `\u0026`). The values are the same.
   - With several problems in one call, the first one reported may change
     (unknown → missing → type).
+  - A result that cannot be encoded (none of today's can fail to) is
+    `internal_error`; it used to be the plain text `encode result: …`.
 
 ## [0.3.0] - 2026-11-28
 

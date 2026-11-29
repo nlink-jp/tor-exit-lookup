@@ -104,7 +104,8 @@ membership は `torbulkexitlist` のみから決まり、`exit-addresses` は ex
 
 ## MCP 面
 
-`tor-exit-lookup mcp` は標準ライブラリの JSON-RPC 2.0 stdio ループで同じ `engine`
+`tor-exit-lookup mcp` は、組織の共通モジュール nlink-jp/mcp（プロトコル、新旧両方の時代。ADR-0001）
+と nlink-jp/mcptool（引数の読み取り・構造化されたエラー・起動。ADR-0002）の上で、stdio で同じ `engine`
 を駆動するため、CLI と MCP の答えは乖離しません。結果は小さい（yes/no ＋わずかな
 メタデータ）ので、asn-lookup の逆引きと違い file-mediation もワークスペースも
 ありません。サーバーはストアの mtime をキーにパース済み集合をキャッシュし、
