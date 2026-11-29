@@ -1,20 +1,15 @@
 package mcp
 
 import (
-	"fmt"
-	"strings"
 	"testing"
+
+	"github.com/nlink-jp/mcptool"
 )
 
-// TestUnknownArgumentIsRefusedByName is the enforcing half of org ADR-021 §4:
-// additionalProperties:false only tells a client what is allowed, and a client
-// that does not check the schema sends the typo anyway. Every tool must refuse
-// it, and the message must name the offending field — a caller that is told
-// only "invalid arguments" has to re-read the schema to find its own typo.
-//
-// `ips` is the one that matters here: a batch sent under a misspelt name used
-// to check nothing at all, and the "provide 'ip'" that came back read as a
-// missing argument rather than a mistyped one.
+// Org ADR-021 §4, now enforced by mcptool (ADR-0002): every tool refuses an
+// argument it does not declare, naming it, before it reads the list or
+// downloads anything. A batch sent under a misspelt `ips` used to check
+// nothing at all.
 func TestUnknownArgumentIsRefusedByName(t *testing.T) {
 	cases := []struct {
 		tool  string
@@ -26,87 +21,60 @@ func TestUnknownArgumentIsRefusedByName(t *testing.T) {
 		{"update_list", `{"force":true}`, "force"},
 		{"list_status", `{"detail":true}`, "detail"},
 		{"get_usage", `{"topic":"lifecycle"}`, "topic"},
+		// The schema names are lower case; another case is another name.
+		{"check_ip", `{"IP":"1.2.3.4"}`, "IP"},
+		{"check_ip", `{"Ips":["1.2.3.4"]}`, "Ips"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tool+"/"+tc.field, func(t *testing.T) {
-			e := newEngine(t, true)
-			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tc.tool, tc.args)
-			text, isErr := callText(t, drive(t, e, req)[0].Result)
-			if !isErr {
-				t.Fatalf("%s accepted unknown argument %q: %s", tc.tool, tc.field, text)
-			}
-			// Matching the decoder's own phrasing, not just the field name: a
-			// message like "provide 'ip'" happens to contain "ip", so a bare
-			// substring test can pass for the wrong reason.
-			want := `unknown field "` + tc.field + `"`
-			if !strings.Contains(text, want) {
-				t.Errorf("%s: error does not name the offending argument: want %s, got %s", tc.tool, want, text)
+			e := toolErr(t, open(t, newEngine(t, true)), tc.tool, tc.args)
+			if e.Code != mcptool.CodeInvalidArguments || e.Details["argument"] != tc.field {
+				t.Errorf("%s: %+v, want invalid_arguments naming %q", tc.tool, e, tc.field)
 			}
 		})
 	}
 }
 
-// TestMalformedArgumentsAreRefused covers the other half of the discarded
-// error: `_ = json.Unmarshal` left `a` at its zero value when the object did
-// not decode, so a wrong-typed argument produced the same call as an absent
-// one — and "provide 'ip'" is a misleading answer to a request that did
-// provide it.
+// A wrong-typed argument is refused as malformed — not answered as if it were
+// absent ("provide 'ip'" would be the wrong answer to a call that did provide
+// it).
 func TestMalformedArgumentsAreRefused(t *testing.T) {
 	cases := []struct {
-		name string
-		args string
+		name, args, argument string
 	}{
-		{"number for string", `{"ip":8}`},
-		{"string for array", `{"ips":"1.2.3.4"}`},
+		{"number for string", `{"ip":8}`, "ip"},
+		{"string for array", `{"ips":"1.2.3.4"}`, "ips"},
+		{"number in the array", `{"ips":["1.2.3.4",5]}`, "ips"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newEngine(t, true)
-			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_ip","arguments":%s}}`, tc.args)
-			text, isErr := callText(t, drive(t, e, req)[0].Result)
-			if !isErr {
-				t.Fatalf("check_ip accepted malformed arguments: %s", text)
-			}
-			if strings.Contains(text, "provide 'ip'") {
-				t.Errorf("check_ip reported the argument as missing instead of malformed: %s", text)
-			}
-			if !strings.Contains(text, "arguments:") {
-				t.Errorf("error is not a decode error: %s", text)
+			e := toolErr(t, open(t, newEngine(t, true)), "check_ip", tc.args)
+			if e.Code != mcptool.CodeInvalidArguments || e.Details["argument"] != tc.argument {
+				t.Errorf("%+v, want invalid_arguments naming %q", e, tc.argument)
 			}
 		})
 	}
 }
 
-// TestOmittedArgumentsStillMeanNone pins the boundary of the change: strict
-// decoding must not turn a legitimately argument-less call into an error.
-func TestOmittedArgumentsStillMeanNone(t *testing.T) {
-	for _, args := range []string{``, `,"arguments":{}`, `,"arguments":null`} {
-		e := newEngine(t, true)
-		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_status"%s}}`, args)
-		text, isErr := callText(t, drive(t, e, req)[0].Result)
-		if isErr {
-			t.Errorf("list_status with arguments %q was refused: %s", args, text)
+// Neither ip nor ips is a missing one-of argument (ADR-0002; mcptool's
+// migration policy §2.2).
+func TestAMissingOneOfIsMissingArgument(t *testing.T) {
+	cl := open(t, newEngine(t, true))
+	for _, args := range []string{`{}`, `{"ip":""}`, `{"ips":[]}`} {
+		e := toolErr(t, cl, "check_ip", args)
+		got, _ := e.Details["one_of"].([]any)
+		if e.Code != mcptool.CodeMissingArgument || len(got) != 2 || got[0] != "ip" || got[1] != "ips" || e.Details["argument"] != nil {
+			t.Errorf("%s: %+v", args, e)
 		}
 	}
 }
 
-// Arguments that are not an object never reach a tool: the protocol layer
-// refuses them with -32602 (server-migration §4), before decodeArgs.
-func TestNonObjectArgumentsAreAProtocolError(t *testing.T) {
-	e := newEngine(t, true)
-	resps := drive(t, e, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_ip","arguments":["1.2.3.4"]}}`)
-	if resps[0].Error == nil || resps[0].Error.Code != -32602 {
-		t.Errorf("array arguments: %+v, want -32602", resps[0])
-	}
-}
-
-// encoding/json matches names case-insensitively; the schema does not. An
-// argument spelt in another case is refused by name.
-func TestAnArgumentInAnotherCaseIsRefused(t *testing.T) {
-	e := newEngine(t, true)
-	resps := drive(t, e, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_ip","arguments":{"IP":"1.2.3.4"}}}`)
-	text, isErr := callText(t, resps[0].Result)
-	if !isErr || !strings.Contains(text, `unknown field "IP"`) {
-		t.Errorf("IP was accepted: %s", text)
+// An omitted, empty or null arguments object still means none.
+func TestOmittedArgumentsStillMeanNone(t *testing.T) {
+	cl := open(t, newEngine(t, true))
+	for _, args := range []string{``, `{}`, `null`} {
+		if text, isErr := call(t, cl, "list_status", args); isErr {
+			t.Errorf("list_status with arguments %q was refused: %s", args, text)
+		}
 	}
 }

@@ -1,16 +1,18 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nlink-jp/mcp/client"
+	"github.com/nlink-jp/mcptool"
+
 	"github.com/nlink-jp/tor-exit-lookup/internal/config"
 	"github.com/nlink-jp/tor-exit-lookup/internal/engine"
 )
@@ -60,161 +62,134 @@ func newEngine(t *testing.T, seed bool) *engine.Engine {
 	return e
 }
 
-type rawResp struct {
-	ID     json.RawMessage `json:"id"`
-	Result json.RawMessage `json:"result"`
-	Error  *rpcError       `json:"error"`
-}
-
-func drive(t *testing.T, e *engine.Engine, requests ...string) []rawResp {
-	t.Helper()
-	out := serveOverClient(t, func(ctx context.Context, in io.Reader, w io.Writer) error {
-		return Serve(ctx, e, "test-ver", in, w)
-	}, strings.Join(requests, "\n")+"\n")
-	var resps []rawResp
-	dec := json.NewDecoder(strings.NewReader(out.String()))
-	for {
-		var r rawResp
-		if err := dec.Decode(&r); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatalf("decode response: %v (buffer: %s)", err, out.String())
-		}
-		resps = append(resps, r)
+func TestToolsOverTheProtocol(t *testing.T) {
+	cl := open(t, newEngine(t, true))
+	if name := cl.Server().Name; name != "tor-exit-lookup" {
+		t.Errorf("serverInfo.name = %q", name)
 	}
-	return resps
-}
-
-func callText(t *testing.T, result json.RawMessage) (string, bool) {
-	t.Helper()
-	var tr toolResult
-	if err := json.Unmarshal(result, &tr); err != nil {
-		t.Fatalf("unmarshal toolResult: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	list, err := cl.ListTools(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(tr.Content) == 0 {
-		t.Fatal("empty content")
+	var names []string
+	for _, tl := range list.Tools {
+		names = append(names, tl.Name)
 	}
-	return tr.Content[0].Text, tr.IsError
-}
-
-func TestServeSequence(t *testing.T) {
-	e := newEngine(t, true)
-	resps := drive(t, e,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_ip","arguments":{"ip":"1.2.3.4"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_status"}}`,
-	)
-	if len(resps) != 4 {
-		t.Fatalf("got %d responses, want 4", len(resps))
+	// The listing keeps toolsList's order (get_usage first).
+	if got := strings.Join(names, ","); got != "get_usage,check_ip,update_list,list_status" {
+		t.Errorf("tools = %s", got)
 	}
-
-	var initRes struct {
-		ServerInfo struct{ Name string } `json:"serverInfo"`
-	}
-	// A failed decode leaves the zero value, which the assertion below rejects.
-	_ = json.Unmarshal(resps[0].Result, &initRes)
-	if initRes.ServerInfo.Name != "tor-exit-lookup" {
-		t.Errorf("serverInfo.name = %q", initRes.ServerInfo.Name)
-	}
-
-	var listRes struct {
-		Tools []struct{ Name string } `json:"tools"`
-	}
-	_ = json.Unmarshal(resps[1].Result, &listRes)
-	if len(listRes.Tools) != 4 {
-		t.Errorf("tools = %d, want 4", len(listRes.Tools))
-	}
-
-	text, isErr := callText(t, resps[2].Result)
-	if isErr || !strings.Contains(text, `"is_exit": true`) || !strings.Contains(text, "AAAA1111") {
+	if text, isErr := call(t, cl, "check_ip", `{"ip":"1.2.3.4"}`); isErr || !strings.Contains(text, `"is_exit":true`) || !strings.Contains(text, "AAAA1111") {
 		t.Errorf("check_ip text = %s (isErr=%v)", text, isErr)
 	}
-
-	text, _ = callText(t, resps[3].Result)
-	if !strings.Contains(text, `"exit_nodes": 3`) {
+	if text, _ := call(t, cl, "list_status", ""); !strings.Contains(text, `"exit_nodes":3`) {
 		t.Errorf("list_status text = %s", text)
 	}
 }
 
 func TestCheckIPNotExit(t *testing.T) {
-	e := newEngine(t, true)
-	resps := drive(t, e,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_ip","arguments":{"ips":["9.9.9.9","bad-ip"]}}}`,
-	)
-	text, isErr := callText(t, resps[0].Result)
+	text, isErr := call(t, open(t, newEngine(t, true)), "check_ip", `{"ips":["9.9.9.9","bad-ip"]}`)
 	if isErr {
 		t.Fatalf("unexpected error: %s", text)
 	}
-	if !strings.Contains(text, `"is_exit": false`) || !strings.Contains(text, "invalid address") {
+	if !strings.Contains(text, `"is_exit":false`) || !strings.Contains(text, "invalid address") {
 		t.Errorf("check_ip text = %s", text)
 	}
 }
 
-func TestCheckIPNoListHint(t *testing.T) {
-	e := newEngine(t, false) // store not written
-	resps := drive(t, e,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_ip","arguments":{"ip":"1.2.3.4"}}}`,
-	)
-	text, isErr := callText(t, resps[0].Result)
-	if !isErr || !strings.Contains(text, "update_list") {
-		t.Errorf("expected error result hinting update_list, got %s (isErr=%v)", text, isErr)
+// With no list, check_ip and list_status are no_list, with today's message
+// pointing at update_list (ADR-0002).
+func TestNoListIsNoList(t *testing.T) {
+	cl := open(t, newEngine(t, false)) // store not written
+	for _, tc := range [][2]string{{"check_ip", `{"ip":"1.2.3.4"}`}, {"list_status", ``}} {
+		e := toolErr(t, cl, tc[0], tc[1])
+		if e.Code != CodeNoList || !strings.Contains(e.Message, "Call the update_list tool") {
+			t.Errorf("%s: %+v, want no_list hinting update_list", tc[0], e)
+		}
+	}
+}
+
+// A store that exists but cannot be read is list_error (ADR-0002).
+func TestAnUnreadableStoreIsListError(t *testing.T) {
+	e := newEngine(t, false)
+	if err := os.WriteFile(e.Cfg.StorePath, []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cl := open(t, e)
+	for _, tc := range [][2]string{{"check_ip", `{"ip":"1.2.3.4"}`}, {"list_status", ``}} {
+		if te := toolErr(t, cl, tc[0], tc[1]); te.Code != CodeListError {
+			t.Errorf("%s: %+v, want list_error", tc[0], te)
+		}
+	}
+}
+
+// A download that fails is update_failed, and the stored list stays as it was
+// (ADR-0002).
+func TestAFailedDownloadIsUpdateFailed(t *testing.T) {
+	e := newEngine(t, true)
+	before, err := os.ReadFile(e.Cfg.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Fetcher = fakeFetcher{failURL: "torbulkexitlist"}
+	te := toolErr(t, open(t, e), "update_list", "")
+	if te.Code != CodeUpdateFailed || !strings.HasPrefix(te.Message, "update failed: ") {
+		t.Errorf("%+v", te)
+	}
+	if after, _ := os.ReadFile(e.Cfg.StorePath); !bytes.Equal(before, after) {
+		t.Error("the store changed although the update failed")
 	}
 }
 
 func TestUpdateListThenStatus(t *testing.T) {
-	e := newEngine(t, false)
-	resps := drive(t, e,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"update_list"}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_status"}}`,
-	)
-	text, isErr := callText(t, resps[0].Result)
-	if isErr || !strings.Contains(text, `"updated": true`) || !strings.Contains(text, `"meta_count": 1`) {
+	cl := open(t, newEngine(t, false))
+	if text, isErr := call(t, cl, "update_list", ""); isErr || !strings.Contains(text, `"updated":true`) || !strings.Contains(text, `"meta_count":1`) {
 		t.Errorf("update_list text = %s (isErr=%v)", text, isErr)
 	}
-	text, isErr = callText(t, resps[1].Result)
-	if isErr || !strings.Contains(text, `"exit_nodes": 3`) {
+	if text, isErr := call(t, cl, "list_status", ""); isErr || !strings.Contains(text, `"exit_nodes":3`) {
 		t.Errorf("list_status after update = %s (isErr=%v)", text, isErr)
 	}
 }
 
-func TestInitializeInstructionsAndGetUsage(t *testing.T) {
-	e := newEngine(t, true)
-	resps := drive(t, e,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_usage"}}`,
-	)
-	var init struct {
-		Instructions string `json:"instructions"`
-	}
-	// A failed decode leaves the zero value, which the assertion below rejects.
-	_ = json.Unmarshal(resps[0].Result, &init)
-	if !strings.Contains(init.Instructions, "get_usage") {
-		t.Errorf("initialize instructions should mention get_usage: %q", init.Instructions)
-	}
-	text, isErr := callText(t, resps[1].Result)
-	if isErr || !strings.Contains(text, "Recovery table") || !strings.Contains(text, "is_exit") {
-		t.Errorf("get_usage manual incomplete: isErr=%v", isErr)
-	}
-}
-
-// ADR-030 §7: the server against the three probe clients (legacy only,
-// dual-era, modern only).
-func TestAgainstTheProbeClients(t *testing.T) {
-	e := newEngine(t, true)
-	probeMatrix(t, func(ctx context.Context, in io.Reader, w io.Writer) error {
-		return Serve(ctx, e, "test", in, w)
-	})
-}
-
 // The client that opens the server receives the instructions — the hint that
-// points it at get_usage — whichever era it opens in.
-func TestOpeningCarriesTheInstructions(t *testing.T) {
-	e := newEngine(t, true)
-	cl := openWith(t, func(ctx context.Context, in io.Reader, w io.Writer) error {
-		return Serve(ctx, e, "test", in, w)
-	}, client.Options{})
-	if got := cl.Instructions(); got != Instructions {
+// points it at get_usage — whichever era it opens in, and get_usage answers
+// the manual as plain text.
+func TestInitializeInstructionsAndGetUsage(t *testing.T) {
+	cl := open(t, newEngine(t, true))
+	if got := cl.Instructions(); got != Instructions || !strings.Contains(got, "get_usage") {
 		t.Errorf("instructions = %q, want the package's Instructions", got)
 	}
+	text, isErr := call(t, cl, "get_usage", "")
+	if isErr || text != usageMarkdown {
+		t.Errorf("get_usage did not answer the manual (isErr=%v)", isErr)
+	}
+}
+
+// A call refused for its arguments does nothing: update_list with an unknown
+// argument downloads nothing and leaves the store as it was.
+func TestARefusedCallDoesNothing(t *testing.T) {
+	e := newEngine(t, true)
+	before, err := os.ReadFile(e.Cfg.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	e.Fetcher = countingFetcher{n: &calls}
+	if te := toolErr(t, open(t, e), "update_list", `{"force":true}`); te.Code != mcptool.CodeInvalidArguments {
+		t.Fatalf("%+v", te)
+	}
+	after, _ := os.ReadFile(e.Cfg.StorePath)
+	if calls != 0 || !bytes.Equal(before, after) {
+		t.Errorf("a refused update_list fetched %d times; store changed: %v", calls, !bytes.Equal(before, after))
+	}
+}
+
+// countingFetcher counts the downloads it is asked for.
+type countingFetcher struct{ n *int }
+
+func (c countingFetcher) Fetch(ctx context.Context, url string) (io.ReadCloser, error) {
+	*c.n++
+	return fakeFetcher{bulk: sampleBulk, meta: sampleMeta}.Fetch(ctx, url)
 }
